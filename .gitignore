@@ -1,0 +1,18 @@
+# secrets and key material: never publish
+.env
+*.env
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.jks
+*_ssl_certs/
+
+# local noise
+*.log
+# TEMPORARY (remove after the first push): catches timestamped backups
+# like wazuh_manager.conf.bak-20260624-044656, which plain *.bak misses.
+*.bak*
+*.swp

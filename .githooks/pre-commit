@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Blocks a commit when the secret scan fails. Enable once with:
+#   git config core.hooksPath .githooks
+exec "$(git rev-parse --show-toplevel)/scripts/check-secrets.sh"
