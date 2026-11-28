@@ -1,76 +1,69 @@
-# Wazuh single-node stack
+# Wazuh single-node SIEM
 
-## What this is
+Wazuh 4.14.9 running as a single-node SIEM on Docker Compose: one manager, one indexer and one dashboard. This is a sanitized copy of the stack I run in my homelab. Every secret is replaced with the literal text `CHANGE_ME`, so it will not start until you supply your own values.
 
-A Wazuh single-node Docker stack: one manager, one indexer and one dashboard. All three services use the same image tag, `${WAZUH_VERSION}`, which `.env.example` sets to `4.14.9` (`wazuh/wazuh-manager`, `wazuh/wazuh-indexer`, `wazuh/wazuh-dashboard`). Certificates come from a separate one-shot compose file that uses `wazuh/wazuh-certs-generator:0.0.4`.
+## What is set up
 
-This is a sanitized copy of a running homelab stack. Every secret has been replaced with a placeholder, so it will not start as-is. See [What was removed](#what-was-removed-and-must-be-supplied).
+The live deployment runs on a Rocky Linux 9 host with SELinux enforcing and firewalld. It has 8 Wazuh agents enrolled, across Ubuntu, Windows 11 and WSL environments. The folder follows the `single-node/` layout of the upstream `wazuh-docker` repository. This is what the files in it configure:
 
-The folder mirrors the `single-node/` directory of the upstream `wazuh-docker` repository.
+- **VirusTotal integration.** File-integrity (syscheck) alerts are passed to the `virustotal` integration as JSON, with a 30-second timeout and 5 retries.
+- **Syslog collection.** A second `<remote>` block takes syslog on 514/udp. It accepts only the private LAN ranges listed in `<allowed-ips>`.
+- **Full event archiving.** `<logall>` and `<logall_json>` are on, so the manager keeps every event it receives, not only the ones that raise an alert.
+- **Detection modules.** The manager config enables file integrity monitoring (12-hour scans, alerts on new files), rootcheck, SCA every 12 hours, hourly system inventory (syscollector) and vulnerability detection with a 60-minute feed update.
+- **Secrets out of the repo.** The compose file reads the three passwords from variables. I keep the env file outside the git clone and pass it with `--env-file`.
+- **One version variable.** `WAZUH_VERSION` sets the image tag of all three services.
+- **SELinux-labelled bind mounts.** Every bind mount in `docker-compose.yml` carries `:Z`, which relabels the file for the container that mounts it.
+- **TLS between all components.** The certificate generator issues a certificate per node. The manager ships alerts to the indexer with full verification, the indexer accepts TLS 1.2 with four ECDHE-GCM ciphers only, and the dashboard serves HTTPS.
+- **Dashboard exposure.** The dashboard is published on host port 443 and attached to an external Docker network named `proxy`, for a reverse proxy. The indexer publishes no host ports.
+- **15-minute dashboard sessions.** Cookie and session TTL are 900000 ms, with keepalive on.
+- **Indexer sizing.** The heap is fixed at 4 GB, with memory lock unlimited.
+- **Checked before publishing.** This copy was sanitized and then run through an automated secret scan (`scripts/check-secrets.sh` plus gitleaks).
 
 ## Layout
 
 ```
 wazuh/
-├── docker-compose.yml              # the three services, 14 named volumes, 2 networks
-├── generate-indexer-certs.yml      # one-shot certificate generator (run before first start)
+├── docker-compose.yml              # three services, 14 named volumes, 2 networks
+├── generate-indexer-certs.yml      # one-shot certificate generator (wazuh-certs-generator 0.0.4)
 ├── .env.example                    # the four variables docker-compose.yml reads
-├── README.md                       # this file
 └── config/
     ├── certs.yml                   # node list the certificate generator reads
     ├── wazuh_cluster/
-    │   └── wazuh_manager.conf      # manager config (ossec.conf), bind-mounted into the manager
+    │   └── wazuh_manager.conf      # manager config (ossec.conf), bind-mounted
     ├── wazuh_dashboard/
     │   ├── opensearch_dashboards.yml   # dashboard server, TLS and session settings
     │   └── wazuh.yml               # dashboard -> Wazuh API connection, enrollment address
     ├── wazuh_indexer/
     │   ├── internal_users.yml      # indexer users and their password hashes
     │   └── wazuh.indexer.yml       # indexer (OpenSearch) settings
-    └── wazuh_indexer_ssl_certs/    # NOT in this repo: generated at deploy time, gitignored
+    └── wazuh_indexer_ssl_certs/    # not in this repo: generated at deploy time
 ```
 
-## Prerequisites
+## Run it
 
-- Docker and Docker Compose v2.
-- `vm.max_map_count=262144` on the host. The indexer needs it. This needs root:
+### Prerequisites
 
-  ```bash
-  sudo sysctl -w vm.max_map_count=262144                                        # apply now
-  echo 'vm.max_map_count=262144' | sudo tee /etc/sysctl.d/99-wazuh-indexer.conf # keep it after a reboot
-  ```
+Docker with Compose v2, enough memory for the 4 GB indexer heap, and `xmllint` if you want to validate the manager config. Then, once per host:
 
-- An existing Docker network named `proxy`. The compose file declares it as `external: true` and attaches the dashboard to it, so compose will not create it:
+```bash
+sudo sysctl -w vm.max_map_count=262144                                        # the indexer needs it; apply now
+echo 'vm.max_map_count=262144' | sudo tee /etc/sysctl.d/99-wazuh-indexer.conf # keep it after a reboot
+docker network create proxy                                                   # external network; compose will not create it
+```
 
-  ```bash
-  docker network create proxy    # skip if it already exists
-  ```
+These host ports must be free:
 
-- Enough memory for the indexer. Its heap is fixed at 4 GB in the compose file (`-Xms4g -Xmx4g`).
-- These host ports free:
+| Host port | Service | Container port | Used for |
+| --- | --- | --- | --- |
+| 1514 | manager | 1514 | agent connections |
+| 1515 | manager | 1515 | agent enrollment |
+| 514/udp | manager | 514/udp | syslog input |
+| 55000 | manager | 55000 | Wazuh API |
+| 443 | dashboard | 5601 | web UI |
 
-  | Host port | Service | Container port |
-  | --- | --- | --- |
-  | 1514 | manager | 1514 |
-  | 1515 | manager | 1515 |
-  | 514/udp | manager | 514/udp |
-  | 55000 | manager | 55000 |
-  | 443 | dashboard | 5601 |
+### Setup
 
-  The indexer publishes no host ports.
-
-- TLS certificates are **not** shipped in this repo. You generate them yourself (Setup, step 3). They land in `config/wazuh_indexer_ssl_certs/`, which is gitignored.
-- `xmllint`, if you want to validate the manager config after editing it.
-
-## Setup
-
-### 1. Create the env file
-
-Recommended layout: keep the real `.env` **outside** the stack directory, one level above the `wazuh-docker` clone. For example `~/docker/wazuh/.env`.
-
-Two reasons:
-
-- A `git pull` inside the clone, during an upstream stack update, can never overwrite it.
-- It can never be caught by a commit or published from the stack directory.
+I keep the env file outside the clone, one level above it, because a `git pull` during an upstream update cannot overwrite it there and it cannot be committed.
 
 ```bash
 cd ~/docker/wazuh/wazuh-docker/single-node   # the directory that holds docker-compose.yml
@@ -78,135 +71,67 @@ cp .env.example ~/docker/wazuh/.env          # the real env file lives outside t
 chmod 600 ~/docker/wazuh/.env                # it will hold passwords
 ```
 
-Then edit it. These four variables are the only `${...}` references in `docker-compose.yml`:
+Set `WAZUH_VERSION`, `INDEXER_PASSWORD`, `API_PASSWORD` and `DASHBOARD_PASSWORD` in it. Then fill in every `CHANGE_ME` from the table in the next section. Do both in one sitting, because the two sides must agree.
 
-| Variable | What it is |
-| --- | --- |
-| `WAZUH_VERSION` | Image tag for all three services. Currently `4.14.9`. |
-| `INDEXER_PASSWORD` | Password of the indexer `admin` user. Used by the manager and the dashboard. |
-| `API_PASSWORD` | Password of the Wazuh API `wazuh-wui` user. Used by the manager and the dashboard. |
-| `DASHBOARD_PASSWORD` | Password of the indexer `kibanaserver` service account the dashboard authenticates with. |
+Generate the certificates once, before the first `up`:
 
-### 2. Restore the removed values
+```bash
+docker compose -f generate-indexer-certs.yml run --rm generator   # writes config/wazuh_indexer_ssl_certs/; needs no env file
+```
 
-Fill in every `CHANGE_ME` listed under [What was removed](#what-was-removed-and-must-be-supplied). The passwords in the env file and the values in the config files must agree, so do both in one sitting.
-
-### 3. Generate the certificates
-
-Run this once, before the first `up`:
+Start the stack. Every compose command passes the env file and runs from the stack directory:
 
 ```bash
 cd ~/docker/wazuh/wazuh-docker/single-node
-docker compose -f generate-indexer-certs.yml run --rm generator   # writes into config/wazuh_indexer_ssl_certs/
+docker compose --env-file ~/docker/wazuh/.env pull
+docker compose --env-file ~/docker/wazuh/.env up -d
 ```
 
-The generator reads `config/certs.yml` and writes the certificates and keys that `docker-compose.yml` bind-mounts into the three services. `generate-indexer-certs.yml` uses no variables, so it needs no `--env-file`.
+`-f` is the compose-file flag, not a substitute for `--env-file`. The dashboard is then on host port 443, for example `https://siem.example.com/`.
 
-### 4. Start the stack
-
-With the external env file, every compose command passes `--env-file` explicitly and runs from the stack directory:
+If you do not want the external layout, the plain default also works. Compose reads `./.env` on its own:
 
 ```bash
-cd ~/docker/wazuh/wazuh-docker/single-node
-docker compose --env-file ~/docker/wazuh/.env pull     # fetch the three images
-docker compose --env-file ~/docker/wazuh/.env up -d    # start in the background
+cp .env.example .env                           # next to docker-compose.yml; edit it before starting
+docker compose pull && docker compose up -d    # no --env-file needed
 ```
 
-`-f` is the compose-**file** flag. It is not a substitute for `--env-file`. Passing the env file to `-f` fails.
-
-The first start takes longer than later ones, because the indexer has to initialize and create its indexes.
-
-The dashboard listens on host port 443:
-
-```
-https://<your-host>/
-```
-
-### Plain default, if you do not use the external layout
+To change the manager config later, edit the file on the host, validate it, and restart the manager only:
 
 ```bash
-cp .env.example .env    # next to docker-compose.yml; .env is gitignored in this repo
-# edit .env, then:
-docker compose pull
-docker compose up -d    # compose reads ./.env by default, no --env-file needed
+( echo '<root>'; cat config/wazuh_cluster/wazuh_manager.conf; echo '</root>' ) | xmllint --noout -   # no output = well-formed
+docker compose --env-file ~/docker/wazuh/.env restart wazuh.manager                                 # apply the change
 ```
-
-This works, but the external layout above is the recommended one.
-
-### Changing the manager config later
-
-`config/wazuh_cluster/wazuh_manager.conf` is bind-mounted into the manager container. Edit the file on the host, validate it, then restart the manager only:
-
-```bash
-# the file has more than one top-level block, so plain xmllint reports a false error.
-# wrap it in a single root element first:
-( echo '<root>'; cat config/wazuh_cluster/wazuh_manager.conf; echo '</root>' ) | xmllint --noout -
-
-docker compose --env-file ~/docker/wazuh/.env restart wazuh.manager   # apply the change
-```
-
-No output and exit code 0 from the `xmllint` line means the file is well-formed.
 
 ## What was removed and must be supplied
 
-Every item below is the literal text `CHANGE_ME` in this copy. Restore the real values in your private copy only. Never commit them.
+Each value below is `CHANGE_ME` in this copy, or the file is absent. Restore real values in your private copy only.
 
-### `config/wazuh_indexer/internal_users.yml`
+| File | Value | Note |
+| --- | --- | --- |
+| `.env` | whole file | Create it from `.env.example`. |
+| `config/wazuh_indexer_ssl_certs/` | whole folder | Created by the certificate generator. |
+| `config/wazuh_indexer/internal_users.yml` | `hash` of all six users | bcrypt hashes, not plaintext. Generate a new one per user. |
+| same | `admin` hash | Must be the hash of `INDEXER_PASSWORD`. |
+| same | `kibanaserver` hash | Must be the hash of `DASHBOARD_PASSWORD`. |
+| `config/wazuh_dashboard/wazuh.yml` | `password` | Must equal `API_PASSWORD`. |
+| same | `enrollment.dns` | Address agents use to reach the manager, such as `siem.example.com` or `192.0.2.10`. |
+| `config/wazuh_cluster/wazuh_manager.conf` | VirusTotal `<api_key>` | The integration does nothing without a key. |
+| same | `<cluster><key>` | Inert while `<cluster><disabled>` is `yes`. Supply one if you enable clustering. |
+| same | `<email_from>`, `<email_to>` | Only needed if you turn `<email_notification>` on. Set `<smtp_server>` too. |
 
-The bcrypt password hash of all six users: `admin`, `kibanaserver`, `kibanaro`, `logstash`, `readall`, `snapshotrestore`.
-
-- These are hashes, not plaintext passwords. You cannot type a password here. You have to generate a new hash for each user.
-- The `admin` hash must be the hash of `INDEXER_PASSWORD` from the env file.
-- The `kibanaserver` hash must be the hash of `DASHBOARD_PASSWORD` from the env file.
-- If a hash and its plaintext do not match, the indexer rejects the login.
-
-The comment at the top of the file names the tool: the indexer security plugin's `hash.sh`. It ships inside the indexer image, so you can run it in a throwaway container. It prompts for the password and prints the hash:
+The six users are `admin`, `kibanaserver`, `kibanaro`, `logstash`, `readall` and `snapshotrestore`. The hash tool ships in the indexer image. It prompts for a password and prints the hash:
 
 ```bash
-# replace <WAZUH_VERSION> with the tag from your env file
-docker run --rm -ti wazuh/wazuh-indexer:<WAZUH_VERSION> \
-  bash /usr/share/wazuh-indexer/plugins/opensearch-security/tools/hash.sh
+docker run --rm -ti wazuh/wazuh-indexer:4.14.9 \
+  bash /usr/share/wazuh-indexer/plugins/opensearch-security/tools/hash.sh   # run once per user
 ```
 
-Run it once per user and paste each result into the matching `hash:` line. The Wazuh documentation covers this under "Changing the default password of Wazuh users" for Docker deployments. It also covers how to apply changed hashes to an indexer that has already been started, which needs one more step than editing this file.
+## Notes
 
-### `config/wazuh_dashboard/wazuh.yml`
-
-- `password`: the Wazuh API password for the `wazuh-wui` user. It must equal `API_PASSWORD` in the env file.
-- `enrollment.dns`: the address agents use to reach the manager when they enroll.
-
-### `config/wazuh_cluster/wazuh_manager.conf`
-
-- `<cluster><key>`: the cluster key. `<cluster><disabled>` is `yes`, so the key is inert in this configuration. Supply one if you enable clustering.
-- `<integration>` `<api_key>` for `virustotal`: your VirusTotal API key. The integration does nothing until a key is supplied.
-- `<email_from>` and `<email_to>`: placeholders. `<email_notification>` is `no`, so they need no value unless you turn email on. If you do, set `<smtp_server>` too. It still holds the upstream example value.
-
-### Files that are not in this repo at all
-
-- `.env`: your real env file. Create it from `.env.example` (Setup, step 1).
-- `config/wazuh_indexer_ssl_certs/`: the whole folder. Create it with the certificate generator (Setup, step 3). `docker-compose.yml` mounts these files from it:
-
-  ```
-  root-ca.pem             root-ca-manager.pem
-  wazuh.manager.pem       wazuh.manager-key.pem
-  wazuh.indexer.pem       wazuh.indexer-key.pem
-  wazuh.dashboard.pem     wazuh.dashboard-key.pem
-  admin.pem               admin-key.pem
-  ```
-
-## Notes and gotchas
-
-- **Generate certificates before the first `up`.** Every service bind-mounts files from `config/wazuh_indexer_ssl_certs/`. The folder does not exist until you run the generator.
-- **The `proxy` network must exist.** It is `external: true`. See Prerequisites.
-- **Bind mounts carry the `:Z` SELinux label.** Every bind mount in `docker-compose.yml` ends in `:Z`. On an SELinux host this relabels the files for the container that mounts them.
-- **The dashboard takes host port 443.** Change the left side of `443:5601` if something else already uses it.
-- **Three passwords live in two places each.** `INDEXER_PASSWORD` and the `admin` hash, `DASHBOARD_PASSWORD` and the `kibanaserver` hash, `API_PASSWORD` and the password in `wazuh.yml`. Change one side and you must change the other.
-- **`wazuh_manager.conf` has two `<ossec_config>` blocks.** That is why plain `xmllint` fails on it. Use the wrapped check shown in Setup.
-- **The manager archives every event.** `<logall>` and `<logall_json>` are both `yes`. This is on top of alerts and uses disk in the `wazuh_logs` volume. Set them to `no` if you do not want it.
-- **Syslog input is restricted by source range.** The second `<remote>` block accepts syslog on 514/udp only from the private ranges listed in its `<allowed-ips>` lines. Change them to match your own network.
-- **Agent enrollment needs no password.** `<auth>` has `<use_password>no</use_password>`, and the enrollment port 1515 is published on the host. Limit who can reach that port.
-- **VirusTotal only looks at file integrity alerts.** The integration is scoped to `<group>syscheck</group>`.
-- **Indexer disk watermarks are off.** `wazuh.indexer.yml` sets `cluster.routing.allocation.disk.threshold_enabled: false`, so the indexer will not stop allocating shards as the disk fills. Watch disk space yourself.
-- **Dashboard sessions expire after 15 minutes.** `opensearch_dashboards.yml` sets the cookie and session TTL to `900000` ms, with keepalive on.
-- **Data lives in named volumes.** There are 14 of them, declared at the bottom of `docker-compose.yml`. Removing the containers keeps the data. Removing the volumes does not.
-- **All three services use `restart: always`.**
+- **Passwords live in two places.** `INDEXER_PASSWORD` and the `admin` hash, `DASHBOARD_PASSWORD` and the `kibanaserver` hash, `API_PASSWORD` and `wazuh.yml`. Change one side and the login fails until you change the other.
+- **Certificates come before the first `up`.** All three services bind-mount files from `config/wazuh_indexer_ssl_certs/`, which does not exist until the generator has run.
+- **Plain `xmllint` fails on the manager config.** The file has two `<ossec_config>` blocks. Use the wrapped check above.
+- **Indexer disk watermarks are off.** `cluster.routing.allocation.disk.threshold_enabled` is `false`, and full archiving is on. Watch disk space yourself.
+- **Data lives in named volumes.** Removing the containers keeps it. Removing the volumes does not.
+- **Enrollment has no password.** `<use_password>` is `no` and port 1515 is published, so restrict who can reach that port. No `<active-response>` block is enabled; only the commands are defined.
