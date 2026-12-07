@@ -1,0 +1,32 @@
+<!--
+  Suricata noise suppression (added 2026-12-07).
+  Source of truth: single-node/config/wazuh_cluster/rules/suricata_noise.xml on the host.
+  Installed into the manager as /var/ossec/etc/rules/suricata_noise.xml through the Wazuh API.
+  Level 0 = no alert. The raw events are still kept in archives (logall_json).
+
+  30-day volume these cover (of 6.60 M rule-86601 alerts):
+    SURICATA Ethertype unknown          5.23 M   decoder event, no threat signal
+    ET INFO STUN Binding Request/Resp.  1.21 M   normal WebRTC / mesh VPN NAT traversal
+    SURICATA STREAM ...                 0.02 M   TCP stream-engine anomalies
+-->
+<group name="suricata,local,noise_suppressed,">
+
+  <rule id="100200" level="0">
+    <if_sid>86601</if_sid>
+    <field name="alert.signature" type="pcre2">^SURICATA Ethertype unknown$</field>
+    <description>Suricata: suppressed - Ethertype unknown (decoder event)</description>
+  </rule>
+
+  <rule id="100201" level="0">
+    <if_sid>86601</if_sid>
+    <field name="alert.signature" type="pcre2">^ET INFO Session Traversal Utilities for NAT \(STUN Binding</field>
+    <description>Suricata: suppressed - STUN binding (NAT traversal)</description>
+  </rule>
+
+  <rule id="100202" level="0">
+    <if_sid>86601</if_sid>
+    <field name="alert.signature" type="pcre2">^SURICATA STREAM </field>
+    <description>Suricata: suppressed - stream-engine anomaly</description>
+  </rule>
+
+</group>
